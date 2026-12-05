@@ -74,17 +74,49 @@ try {
         $stmt=$pdo->prepare('INSERT INTO departments (name,description) VALUES (?,?)'); $stmt->execute([$name,$body['description'] ?? null]);
         respond(201,['data'=>['id'=>(int)$pdo->lastInsertId(),'name'=>$name]]);
     }
+    if (preg_match('#^departments/(\d+)$#', $route, $departmentMatch)) {
+        requireRole($user, ['admin']);
+        $departmentId = (int) $departmentMatch[1];
+        if ($method === 'GET') {
+            $statement = $pdo->prepare('SELECT id,name,description,created_at FROM departments WHERE id=?');
+            $statement->execute([$departmentId]);
+            $department = $statement->fetch();
+            if (!$department) respond(404, ['error'=>'Department not found']);
+            respond(200, ['data'=>$department]);
+        }
+        if (in_array($method, ['PATCH','PUT'], true)) {
+            $fields = ['name','description']; $set = []; $values = [];
+            foreach ($fields as $field) if (array_key_exists($field, $body)) {
+                if ($field === 'name' && trim((string)$body[$field]) === '') respond(422, ['error'=>'Department name cannot be empty']);
+                $set[] = "$field=?"; $values[] = $field === 'name' ? trim((string)$body[$field]) : $body[$field];
+            }
+            if (!$set) respond(422, ['error'=>'No editable fields provided']);
+            $values[] = $departmentId;
+            $statement = $pdo->prepare('UPDATE departments SET '.implode(',', $set).' WHERE id=?');
+            $statement->execute($values);
+            if (!$statement->rowCount()) respond(404, ['error'=>'Department not found or unchanged']);
+            respond(200, ['message'=>'Department updated']);
+        }
+        if ($method === 'DELETE') {
+            $statement = $pdo->prepare('DELETE FROM departments WHERE id=?');
+            $statement->execute([$departmentId]);
+            if (!$statement->rowCount()) respond(404, ['error'=>'Department not found']);
+            respond(200, ['message'=>'Department deleted']);
+        }
+    }
     if ($route === 'users' && $method === 'POST') {
         $isSelfRegistration = !$user;
         if (!$isSelfRegistration) requireRole($user, ['admin']);
         $first=trim((string)($body['first_name'] ?? '')); $last=trim((string)($body['last_name'] ?? ''));
         $email=filter_var($body['email'] ?? '', FILTER_VALIDATE_EMAIL); $password=$body['password'] ?? '';
         $role=$isSelfRegistration ? 'employee' : ($body['role'] ?? 'employee');
+        $status=$isSelfRegistration ? 'inactive' : ($body['status'] ?? 'active');
         if ($first==='' || $last==='' || !$email || !is_string($password) || strlen($password)<10 || !in_array($role,['employee','technician','admin'],true)) respond(422,['error'=>'Provide names, valid email, password of at least 10 characters, and a valid role']);
+        if (!in_array($status, ['active','inactive'], true)) respond(422, ['error'=>'Invalid account status']);
         $stmt=$pdo->prepare('INSERT INTO users (department_id,first_name,last_name,email,phone,password,role,status) VALUES (?,?,?,?,?,?,?,?)');
-        try { $stmt->execute([$body['department_id'] ?? null,$first,$last,$email,$body['phone'] ?? null,password_hash($password,PASSWORD_DEFAULT),$role,$isSelfRegistration?'inactive':($body['status'] ?? 'active')]); }
+        try { $stmt->execute([$body['department_id'] ?? null,$first,$last,$email,$body['phone'] ?? null,password_hash($password,PASSWORD_DEFAULT),$role,$status]); }
         catch (PDOException $e) { if ($e->getCode()==='23000') respond(409,['error'=>'Email already exists']); throw $e; }
-        respond(201,['data'=>['id'=>(int)$pdo->lastInsertId(),'first_name'=>$first,'last_name'=>$last,'email'=>$email,'role'=>$role,'status'=>$isSelfRegistration?'inactive':($body['status'] ?? 'active')]]);
+        respond(201,['data'=>['id'=>(int)$pdo->lastInsertId(),'first_name'=>$first,'last_name'=>$last,'email'=>$email,'role'=>$role,'status'=>$status]]);
     }
     if ($route === 'users' && $method === 'GET') {
         requireRole($user,['admin']); respond(200,['data'=>$pdo->query('SELECT id,department_id,first_name,last_name,email,phone,role,status,created_at FROM users ORDER BY last_name,first_name')->fetchAll()]);
@@ -94,9 +126,20 @@ try {
         if ($method==='GET') { $s=$pdo->prepare('SELECT id,department_id,first_name,last_name,email,phone,role,status,created_at FROM users WHERE id=?'); $s->execute([$id]); $row=$s->fetch(); if(!$row) respond(404,['error'=>'User not found']); respond(200,['data'=>$row]); }
         if (in_array($method,['PATCH','PUT'],true)) {
             $fields=['first_name','last_name','email','phone','department_id','role','status']; $set=[];$values=[];
-            foreach($fields as $field) if(array_key_exists($field,$body)){ if($field==='role'&&!in_array($body[$field],['employee','technician','admin'],true)) respond(422,['error'=>'Invalid role']); if($field==='status'&&!in_array($body[$field],['active','inactive'],true)) respond(422,['error'=>'Invalid status']); $set[]="$field = ?";$values[]=$body[$field]; }
-            if(isset($body['password']) && $body['password']!==''){if(strlen((string)$body['password'])<10) respond(422,['error'=>'Password must be at least 10 characters']);$set[]='password = ?';$values[]=password_hash($body['password'],PASSWORD_DEFAULT);}
-            if(!$set) respond(422,['error'=>'No editable fields provided']); $values[]=$id;$s=$pdo->prepare('UPDATE users SET '.implode(',',$set).' WHERE id=?');$s->execute($values);if(!$s->rowCount()) respond(404,['error'=>'User not found or unchanged']);respond(200,['message'=>'User updated']);
+            foreach($fields as $field) if(array_key_exists($field,$body)){
+                if($field==='role'&&!in_array($body[$field],['employee','technician','admin'],true)) respond(422,['error'=>'Invalid role']);
+                if($field==='status'&&!in_array($body[$field],['active','inactive'],true)) respond(422,['error'=>'Invalid status']);
+                if($field==='email'&&!filter_var($body[$field], FILTER_VALIDATE_EMAIL)) respond(422,['error'=>'Invalid email']);
+                if(in_array($field,['first_name','last_name'],true)&&trim((string)$body[$field])==='') respond(422,['error'=>'Names cannot be empty']);
+                $set[]="$field = ?";$values[]=$body[$field];
+            }
+            if(isset($body['password']) && $body['password']!==''){if(!is_string($body['password'])||strlen($body['password'])<10) respond(422,['error'=>'Password must be at least 10 characters']);$set[]='password = ?';$values[]=password_hash($body['password'],PASSWORD_DEFAULT);}
+            if(!$set) respond(422,['error'=>'No editable fields provided']);
+            $values[]=$id;
+            try {$s=$pdo->prepare('UPDATE users SET '.implode(',',$set).' WHERE id=?');$s->execute($values);}
+            catch (PDOException $e) { if ($e->getCode()==='23000') respond(409,['error'=>'Email already exists']); throw $e; }
+            if(!$s->rowCount()) { $check=$pdo->prepare('SELECT id FROM users WHERE id=?');$check->execute([$id]);if(!$check->fetch())respond(404,['error'=>'User not found']); }
+            respond(200,['message'=>'User updated']);
         }
     }
     respond(404,['error'=>'Route not found']);
